@@ -134,6 +134,7 @@ v_wind       = 0.95       # physical v_inf/c
 t0           = 5e-1       # Not in Kelvin, Jets are of order 1e10 K, t is neq T
 beta_target  = 0.01
 x_wall       = -10.0      # this is the target value but the pgen will correct to the nearest valid face: x1min + n * (x1max - x1min)/nx1
+n_ramp       = 4.0
 user_hist    = true
 
 <output1>
@@ -175,7 +176,7 @@ single_file_per_rank = true
 
 <output7>
 file_type = bin
-slice_x2  = 576.0           # or whatever x2max is
+slice_x2  = 571.0           # or whatever x2max is
 id        = slice_ymax
 variable  = mhd_w_bcc
 dt        = 10.0

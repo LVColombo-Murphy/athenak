@@ -25,7 +25,8 @@
 //!               (the relativistic normal-frame velocity; reduces to v_inf
 //!                in the non-rel limit but includes the gamma factor)
 //!    uu^i     = (0, 0, 0)                                  inside excision
-//!    A_x      = b0 * x3,  A_y = A_z = 0                    (-> uniform B = b0 y_hat)
+//!    A_x      = b0 * x3 until smooth curve to zero across x_wall - dx_ramp --> x_wall
+//!    A_y = A_z = 0
 //!
 //! B-field amplitude b0 (coordinate-frame B^y) is set from beta_inf using the
 //! relativistic formula for B perpendicular to v:
@@ -116,8 +117,10 @@ struct bhl_pgen {
   // b0 set from beta_target using the relativistic formula (see file header).
   Real b0;              // coordinate-frame horizontal field amplitude
 
-  // Add x value such that wind only is initialized up to this x_wall
+  // B-field is uniform for x < x_wall - dx_ramp, decays smoothly (cosine ramp)
+  // to zero over x_wall - dx_ramp < x < x_wall, and is zero for x > x_wall.
   Real x_wall;
+  Real dx_ramp;         // width of the B-field ramp
 };
 
   bhl_pgen bhl;
@@ -161,8 +164,9 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   auto &grids = spherical_grids;
   const Real rflux = (is_radiation_enabled) ? ceil(r_excise + 1.0) : 1.0 + sqrt(1.0 - SQR(bhl.spin));
   grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, rflux));
+  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 3.0));
   grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 12.0));
-  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 24.0));
+  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 48.0));
   user_hist_func = WindFluxes;
 
   // Select either Hydro or MHD
@@ -228,6 +232,16 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
       bhl.x_wall = x1min_mesh + n_snap * dx1_base;
   }
 
+  // B-field ramp width: an integer number of root-level cells, so both ramp ends
+  // (x_wall - dx_ramp and x_wall) lie on faces shared by every refinement level.
+  int n_ramp = pin->GetOrAddInteger("problem", "n_ramp", 4);
+  bhl.dx_ramp = n_ramp * dx1_base;
+  if (bhl.x_wall - bhl.dx_ramp <= x1min_mesh) {
+    std::cout << "### WARNING: B-field ramp starts at x = " << bhl.x_wall - bhl.dx_ramp
+              << ", at or outside x1min = " << x1min_mesh
+              << "; injected B will not match the ramped field at the -x face." << std::endl;
+  }
+
   if (fabs(bhl.x_wall - x_wall_input) > 1e-10) {
       std::cout << "### WARNING: x_wall adjusted from "
                 << x_wall_input << " to " << bhl.x_wall
@@ -273,7 +287,7 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   // initialize primitive variables for new run ---------------------------------------
   //   uniform: rho = rho0, p = rho0*t0, uu^i = (gamma_inf*v_inf, 0, 0) outside excision
   //   excision: rho = dexcise, p = pexcise, uu^i = 0
-  //   uniform B_z via vector potential (below)
+  //   uniform B_z via vector potential until x_wall - dx_ramp where it curves smoothly to zero at x_wall
 
   auto trs = bhl;
   auto &size = pmbp->pmb->mb_size;
@@ -311,19 +325,14 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
     Real rho, pgas, urad = 0.0;
     Real uu1, uu2, uu3;
-    if (r_excise > 1.0 && x1v < trs.x_wall) {
-      // Asymptotic-wind state (along +x) up to x < x_wall; uu^x = gamma_inf * v_inf (normal-frame).
+    if (r_excise > 1.0) {
+      // Outside horizon: asymptotic-wind state everywhere; uu^x = gamma_inf * v_inf
       rho  = trs.rho0;
       pgas = rho * trs.t0;
       if (is_radiation_enabled) urad = trs.arad * SQR(SQR(trs.t0));
       uu1 = trs.uu_wind;  uu2 = 0.0;  uu3 = 0.0;
-    } else if (r_excise <= 1.0) {
-      // Inside horizon: apply excision floors, zero velocity
-      rho  = trs.dexcise;
-      pgas = trs.pexcise;
-      uu1 = 0.0;  uu2 = 0.0;  uu3 = 0.0;
     } else {
-      // Outside horizon for x > x_wall: apply excision floors, zero velocity
+      // Inside horizon: apply excision floors, zero velocity
       rho  = trs.dexcise;
       pgas = trs.pexcise;
       uu1 = 0.0;  uu2 = 0.0;  uu3 = 0.0;
@@ -589,14 +598,21 @@ static void GetBoyerLindquistCoordinates(struct bhl_pgen pgen,
 
 //----------------------------------------------------------------------------------------
 // Vector potential for a uniform B-field along +y in Cartesian Kerr-Schild:
-//   A_x = b0 * x3,  A_y = A_z = 0  =>  B = curl A = (0, b0, 0).
+//   A_x = b0 * x3,  A_y = A_z = 0  =>  B = curl A = (0, b0, 0) untill smooth curve to zero.
 // Same prescription as Kim & Most 2025 (their Eq. 21 with theta_B = 90 deg):
 // asymptotically uniform B, no Wald-style spin correction.
 
 KOKKOS_INLINE_FUNCTION
 Real A1(struct bhl_pgen pgen, Real x1, Real x2, Real x3) {
-  if (x1 <= pgen.x_wall) {        // modified to have a B-field only from x-min to x <= x_wall to prevent magnetic fields initialized within
-    return pgen.b0 * x3;          // the BH but excised by the event horizon, uncertain if these field lines would be stuck 
+  // A_x = b0 * f(x) * x3  ->  B = b0 * f(x) * y_hat, with
+  //   f = 1                                           for x <= x_wall - dx_ramp
+  //   f = 0.5*(1 - cos(pi*(x - x_wall)/dx_ramp))      for x_wall - dx_ramp < x < x_wall
+  //   f = 0                                           for x >= x_wall
+  if (x1 <= pgen.x_wall - pgen.dx_ramp) {              // modified to have a B-field only from x-min to x <= x_wall to prevent
+    return pgen.b0 * x3;                               // magnetic fields initialized within the BH but excised by the event horizon,
+  } else if (x1 < pgen.x_wall) {                       // uncertain if these field lines would be stuck
+    Real f = 0.5*(1.0 - cos(M_PI*(x1 - pgen.x_wall)/pgen.dx_ramp));
+    return pgen.b0 * f * x3;
   } else {
     return 0.0;
   }
@@ -1085,9 +1101,18 @@ void WindFluxes(HistoryData *pdata, Mesh *pm) {
 
   auto &grids = pm->pgen->spherical_grids;
   int nradii = grids.size();
-  int nflux = (is_mhd) ? 4 : 3;
+  // per radius: mdot, edot, ldot, [phi], pdot_x, pdot_y, pdot_z
+  int nflux = (is_mhd) ? 7 : 6;
+  int ip = (is_mhd) ? 4 : 3;   // index of first momentum-flux slot
 
-  pdata->nhist = nradii*nflux;
+  // Volume integrals over two shells, r_in < r < r_out, with
+  //   r_in = grids[1] (r=3), r_out = grids[2] (r=12) and grids[3] (r=48).
+  // Per shell: Sx,Sy,Sz (gravitational source on gas) and Px,Py,Pz (gas momentum).
+  const int nshell = 2;
+  const int nvol = 6;
+  const int ivol = nradii*nflux;   // first volume-integral slot
+
+  pdata->nhist = nradii*nflux + nshell*nvol;  
   if (pdata->nhist > NHISTORY_VARIABLES) {
     std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
               << std::endl << "User history function specified pdata->nhist larger than"
@@ -1104,6 +1129,21 @@ void WindFluxes(HistoryData *pdata, Mesh *pm) {
     if (is_mhd) {
       pdata->label[nflux*g+3] = "phi_" + rad_str;
     }
+    pdata->label[nflux*g+ip+0] = "pxdot_" + rad_str;
+    pdata->label[nflux*g+ip+1] = "pydot_" + rad_str;
+    pdata->label[nflux*g+ip+2] = "pzdot_" + rad_str;
+  }
+
+  for (int s=0; s<nshell; ++s) {
+    std::stringstream stream;
+    stream << std::fixed << std::setprecision(1) << grids[2+s]->radius;
+    std::string rad_str = stream.str();
+    pdata->label[ivol+nvol*s+0] = "Sx_" + rad_str;
+    pdata->label[ivol+nvol*s+1] = "Sy_" + rad_str;
+    pdata->label[ivol+nvol*s+2] = "Sz_" + rad_str;
+    pdata->label[ivol+nvol*s+3] = "Px_" + rad_str;
+    pdata->label[ivol+nvol*s+4] = "Py_" + rad_str;
+    pdata->label[ivol+nvol*s+5] = "Pz_" + rad_str;
   }
 
   DualArray2D<Real> interpolated_bcc;
@@ -1112,6 +1152,9 @@ void WindFluxes(HistoryData *pdata, Mesh *pm) {
     pdata->hdata[nflux*g+1] = 0.0;
     pdata->hdata[nflux*g+2] = 0.0;
     if (is_mhd) pdata->hdata[nflux*g+3] = 0.0;
+    pdata->hdata[nflux*g+ip+0] = 0.0;
+    pdata->hdata[nflux*g+ip+1] = 0.0;
+    pdata->hdata[nflux*g+ip+2] = 0.0;
 
     if (is_mhd) {
       grids[g]->InterpolateToSphere(3, bcc0_);
@@ -1199,7 +1242,140 @@ void WindFluxes(HistoryData *pdata, Mesh *pm) {
       if (is_mhd) {
         pdata->hdata[nflux*g+3] += 0.5*fabs(br*u0 - b0*ur)*sqrtmdet*domega;
       }
+
+      Real wtot = int_dn + gamma*int_ie + b_sq;
+      Real ptot = (gamma - 1.0)*int_ie + 0.5*b_sq;
+      Real t1_x = wtot*ur*u_1 - br*b_1 + ptot*drdx;
+      Real t1_y = wtot*ur*u_2 - br*b_2 + ptot*drdy;
+      Real t1_z = wtot*ur*u_3 - br*b_3 + ptot*drdz;
+      pdata->hdata[nflux*g+ip+0] += -1.0*t1_x*sqrtmdet*domega;
+      pdata->hdata[nflux*g+ip+1] += -1.0*t1_y*sqrtmdet*domega;
+      pdata->hdata[nflux*g+ip+2] += -1.0*t1_z*sqrtmdet*domega;
     }
+  }
+
+  // ---- Volume integrals over shells r_in < r_KS < r_out -----------------------------
+  // S_i = (1/2) T^{mu nu} d_i g_{mu nu}: gravitational force density on the gas
+  //       (the same geometric source term AthenaK adds to the momentum equation).
+  // P_i = T^t_i = u0(IM1..IM3): gas momentum density.
+  // sqrt(-g) = 1 in Cartesian Kerr-Schild, so dV = dx dy dz.
+  const Real r_in = grids[1]->radius;
+  const Real r_o1 = grids[2]->radius;
+  const Real r_o2 = grids[3]->radius;
+
+  auto &indcs = pm->mb_indcs;
+  auto &size = pmbp->pmb->mb_size;
+  int is = indcs.is, js = indcs.js, ks = indcs.ks;
+  int nx1 = indcs.nx1, nx2 = indcs.nx2, nx3 = indcs.nx3;
+  const int nmkji = (pmbp->nmb_thispack)*nx3*nx2*nx1;
+  const int nkji = nx3*nx2*nx1;
+  const int nji  = nx2*nx1;
+  DvceArray5D<Real> u0_ = (is_mhd) ? pmbp->pmhd->u0 : pmbp->phydro->u0;
+  const Real gam = gamma;
+  const bool mhd = is_mhd;
+  const bool flat_ = flat;
+  const Real spin_ = spin;
+
+  array_sum::GlobalSum vol_sum;
+  Kokkos::parallel_reduce("bhl_vol_hist", Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
+  KOKKOS_LAMBDA(const int &idx, array_sum::GlobalSum &mb_sum) {
+    int m = (idx)/nkji;
+    int k = (idx - m*nkji)/nji;
+    int j = (idx - m*nkji - k*nji)/nx1;
+    int i = (idx - m*nkji - k*nji - j*nx1) + is;
+    k += ks;
+    j += js;
+
+    Real x1v = CellCenterX(i-is, nx1, size.d_view(m).x1min, size.d_view(m).x1max);
+    Real x2v = CellCenterX(j-js, nx2, size.d_view(m).x2min, size.d_view(m).x2max);
+    Real x3v = CellCenterX(k-ks, nx3, size.d_view(m).x3min, size.d_view(m).x3max);
+
+    // Kerr-Schild radius of the cell center; skip cells outside both shells
+    Real a2 = SQR(spin_);
+    Real rr2 = SQR(x1v) + SQR(x2v) + SQR(x3v);
+    Real r = sqrt(0.5*(rr2 - a2 + sqrt(SQR(rr2 - a2) + 4.0*a2*SQR(x3v))));
+    if (r <= r_in || r >= r_o2) return;
+
+    Real vol = size.d_view(m).dx1*size.d_view(m).dx2*size.d_view(m).dx3;
+
+    Real glower[4][4], gupper[4][4];
+    ComputeMetricAndInverse(x1v, x2v, x3v, flat_, spin_, glower, gupper);
+
+    // Contravariant 4-velocity from normal-frame primitive velocity
+    Real rho = w0_(m,IDN,k,j,i);
+    Real ie  = w0_(m,IEN,k,j,i);
+    Real uu1 = w0_(m,IVX,k,j,i);
+    Real uu2 = w0_(m,IVY,k,j,i);
+    Real uu3 = w0_(m,IVZ,k,j,i);
+    Real q = glower[1][1]*uu1*uu1 + 2.0*glower[1][2]*uu1*uu2 + 2.0*glower[1][3]*uu1*uu3
+           + glower[2][2]*uu2*uu2 + 2.0*glower[2][3]*uu2*uu3 + glower[3][3]*uu3*uu3;
+    Real alpha = sqrt(-1.0/gupper[0][0]);
+    Real lor = sqrt(1.0 + q);
+    Real uc[4];
+    uc[0] = lor/alpha;
+    uc[1] = uu1 - alpha*lor*gupper[0][1];
+    uc[2] = uu2 - alpha*lor*gupper[0][2];
+    uc[3] = uu3 - alpha*lor*gupper[0][3];
+
+    // Contravariant 4-magnetic field (zero for pure hydro)
+    Real bc[4] = {0.0, 0.0, 0.0, 0.0};
+    Real b_sq = 0.0;
+    if (mhd) {
+      Real u_1 = glower[1][0]*uc[0] + glower[1][1]*uc[1] + glower[1][2]*uc[2]
+               + glower[1][3]*uc[3];
+      Real u_2 = glower[2][0]*uc[0] + glower[2][1]*uc[1] + glower[2][2]*uc[2]
+               + glower[2][3]*uc[3];
+      Real u_3 = glower[3][0]*uc[0] + glower[3][1]*uc[1] + glower[3][2]*uc[2]
+               + glower[3][3]*uc[3];
+      Real bb1 = bcc0_(m,IBX,k,j,i);
+      Real bb2 = bcc0_(m,IBY,k,j,i);
+      Real bb3 = bcc0_(m,IBZ,k,j,i);
+      bc[0] = u_1*bb1 + u_2*bb2 + u_3*bb3;
+      bc[1] = (bb1 + bc[0]*uc[1])/uc[0];
+      bc[2] = (bb2 + bc[0]*uc[2])/uc[0];
+      bc[3] = (bb3 + bc[0]*uc[3])/uc[0];
+      for (int mu=0; mu<4; ++mu) {
+        for (int nu=0; nu<4; ++nu) {
+          b_sq += glower[mu][nu]*bc[mu]*bc[nu];
+        }
+      }
+    }
+
+    // T^{mu nu} = w u^mu u^nu + p_tot g^{mu nu} - b^mu b^nu, contracted with d_i g_{mu nu}
+    Real wtot = rho + gam*ie + b_sq;
+    Real ptot = (gam - 1.0)*ie + 0.5*b_sq;
+    Real dg_dx1[4][4], dg_dx2[4][4], dg_dx3[4][4];
+    ComputeMetricDerivatives(x1v, x2v, x3v, flat_, spin_, dg_dx1, dg_dx2, dg_dx3);
+    Real s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    for (int mu=0; mu<4; ++mu) {
+      for (int nu=0; nu<4; ++nu) {
+        Real tt = wtot*uc[mu]*uc[nu] + ptot*gupper[mu][nu] - bc[mu]*bc[nu];
+        s1 += 0.5*dg_dx1[mu][nu]*tt;
+        s2 += 0.5*dg_dx2[mu][nu]*tt;
+        s3 += 0.5*dg_dx3[mu][nu]*tt;
+      }
+    }
+
+    // Accumulate into each shell this cell lies in (shell 0: r<r_o1, shell 1: r<r_o2)
+    array_sum::GlobalSum hvars;
+    for (int s=0; s<2; ++s) {
+      Real r_out = (s == 0) ? r_o1 : r_o2;
+      if (r < r_out) {
+        int n0 = ivol + 6*s;
+        hvars.the_array[n0+0] = vol*s1;
+        hvars.the_array[n0+1] = vol*s2;
+        hvars.the_array[n0+2] = vol*s3;
+        hvars.the_array[n0+3] = vol*u0_(m,IM1,k,j,i);
+        hvars.the_array[n0+4] = vol*u0_(m,IM2,k,j,i);
+        hvars.the_array[n0+5] = vol*u0_(m,IM3,k,j,i);
+      }
+    }
+    mb_sum += hvars;
+  }, Kokkos::Sum<array_sum::GlobalSum>(vol_sum));
+  Kokkos::fence();
+
+  for (int n=ivol; n<ivol+nshell*nvol; ++n) {
+    pdata->hdata[n] = vol_sum.the_array[n];
   }
 
   for (int n=pdata->nhist; n<NHISTORY_VARIABLES; ++n) {
