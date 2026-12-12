@@ -163,10 +163,10 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   // Spherical Grid for user-defined history
   auto &grids = spherical_grids;
   const Real rflux = (is_radiation_enabled) ? ceil(r_excise + 1.0) : 1.0 + sqrt(1.0 - SQR(bhl.spin));
-  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, rflux));
-  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 3.0));
-  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 12.0));
-  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 5, 48.0));
+  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 40, rflux));
+  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 40, 3.0));
+  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 40, 12.0));
+  grids.push_back(std::make_unique<SphericalGrid>(pmbp, 40, 48.0));
   user_hist_func = WindFluxes;
 
   // Select either Hydro or MHD
